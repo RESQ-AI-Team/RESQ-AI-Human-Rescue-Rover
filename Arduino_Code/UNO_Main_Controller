@@ -1,1 +1,430 @@
 
+/*
+  RESQ-AI ARDUINO UNO - UPDATED
+
+  MOTOR SHIELD: HW-130 / Adafruit Motor Shield V1
+  Motors: M1, M2, M3, M4
+
+  PAN SERVO:  D10
+  TILT SERVO: D9
+
+  HC-05:
+    TXD -> UNO D0
+    RXD <- UNO D1 through voltage divider
+
+  GPS NEO-6M:
+    GPS TX -> UNO A1
+    GPS RX -> UNO A2 (optional)
+
+  SENSORS:
+    Vibration -> D2
+    Microphone -> A0
+    PIR -> A3
+
+  ESP32-CAM:
+    UNO A5 -> voltage divider -> ESP32 GPIO13
+    Common GND
+
+  Nano packet:
+    pan,tilt,direction
+
+  ESP32 telemetry:
+    DATA,lat,lon,satellites,vibration,micRaw,pir
+*/
+
+#include <AFMotor.h>
+#include <Servo.h>
+#include <SoftwareSerial.h>
+#include <TinyGPSPlus.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+
+// ---------------- MOTOR SHIELD ----------------
+
+AF_DCMotor M1(1, MOTOR12_1KHZ);
+AF_DCMotor M2(2, MOTOR12_1KHZ);
+AF_DCMotor M3(3, MOTOR34_1KHZ);
+AF_DCMotor M4(4, MOTOR34_1KHZ);
+
+const uint8_t MOTOR_SPEED = 150;
+
+void setMotorSpeed() {
+  M1.setSpeed(MOTOR_SPEED);
+  M2.setSpeed(MOTOR_SPEED);
+  M3.setSpeed(MOTOR_SPEED);
+  M4.setSpeed(MOTOR_SPEED);
+}
+
+void stopRover() {
+  M1.run(RELEASE);
+  M2.run(RELEASE);
+  M3.run(RELEASE);
+  M4.run(RELEASE);
+}
+
+void driveRover(char direction) {
+  setMotorSpeed();
+
+  switch (direction) {
+    case 'F':
+      M1.run(FORWARD);
+      M2.run(FORWARD);
+      M3.run(FORWARD);
+      M4.run(FORWARD);
+      break;
+
+    case 'B':
+      M1.run(BACKWARD);
+      M2.run(BACKWARD);
+      M3.run(BACKWARD);
+      M4.run(BACKWARD);
+      break;
+
+    case 'L':
+      M1.run(BACKWARD);
+      M2.run(BACKWARD);
+      M3.run(FORWARD);
+      M4.run(FORWARD);
+      break;
+
+    case 'R':
+      M1.run(FORWARD);
+      M2.run(FORWARD);
+      M3.run(BACKWARD);
+      M4.run(BACKWARD);
+      break;
+
+    case 'S':
+    default:
+      stopRover();
+      break;
+  }
+}
+
+// ---------------- SERVOS ----------------
+
+Servo panServo;
+Servo tiltServo;
+
+const byte PAN_PIN = 10;
+const byte TILT_PIN = 9;
+
+const int PAN_HOME = 90;
+const int TILT_HOME = 105;
+
+const int PAN_MIN = 0;
+const int PAN_MAX = 180;
+const int TILT_MIN = 75;
+const int TILT_MAX = 135;
+
+int currentPan = PAN_HOME;
+int currentTilt = TILT_HOME;
+
+void updateServos(int requestedPan, int requestedTilt) {
+  requestedPan = constrain(requestedPan, PAN_MIN, PAN_MAX);
+  requestedTilt = constrain(requestedTilt, TILT_MIN, TILT_MAX);
+
+  // Ignore tiny changes to prevent servo jitter.
+  if (abs(requestedPan - currentPan) >= 2) {
+    currentPan = requestedPan;
+    panServo.write(currentPan);
+  }
+
+  if (abs(requestedTilt - currentTilt) >= 2) {
+    currentTilt = requestedTilt;
+    tiltServo.write(currentTilt);
+  }
+}
+
+// ---------------- GPS ----------------
+
+#define GPS_RX_PIN A1
+#define GPS_TX_PIN A2
+
+SoftwareSerial gpsSerial(GPS_RX_PIN, GPS_TX_PIN);
+TinyGPSPlus gps;
+
+const unsigned long GPS_STALE_MS = 15000;
+
+void readGPS() {
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+}
+
+// Format coordinates without AVR floating-point printf support.
+void formatCoordinate(double coordinate, char *output, size_t outputSize) {
+  long scaled = (long)(coordinate * 1000000.0 +
+                       (coordinate >= 0 ? 0.5 : -0.5));
+
+  bool negative = scaled < 0;
+  unsigned long absoluteValue =
+      negative ? (unsigned long)(-scaled) : (unsigned long)scaled;
+
+  unsigned long whole = absoluteValue / 1000000UL;
+  unsigned long fraction = absoluteValue % 1000000UL;
+
+  snprintf(
+    output,
+    outputSize,
+    "%s%lu.%06lu",
+    negative ? "-" : "",
+    whole,
+    fraction
+  );
+}
+
+// ---------------- SENSORS ----------------
+
+const byte VIB_PIN = 2;
+const byte MIC_PIN = A0;
+const byte PIR_PIN = A3;
+
+const int MIC_THRESHOLD = 550;
+
+int vibrationValue = 0;
+int micRawValue = 0;
+int soundValue = 0;
+int pirValue = 0;
+
+void readSensors() {
+  vibrationValue = (digitalRead(VIB_PIN) == LOW) ? 1 : 0;
+
+  micRawValue = analogRead(MIC_PIN);
+  soundValue = (micRawValue > MIC_THRESHOLD) ? 1 : 0;
+
+  pirValue = digitalRead(PIR_PIN) ? 1 : 0;
+}
+
+// ---------------- ESP32 TELEMETRY ----------------
+
+const byte ESP_TX_PIN = A5;
+
+const unsigned long TELEMETRY_INTERVAL = 2000;
+unsigned long lastTelemetry = 0;
+
+const unsigned int UART_BIT_TIME = 104;
+
+void sendUARTByte(byte value) {
+  digitalWrite(ESP_TX_PIN, LOW);
+  delayMicroseconds(UART_BIT_TIME);
+
+  for (byte bitNumber = 0; bitNumber < 8; bitNumber++) {
+    digitalWrite(
+      ESP_TX_PIN,
+      (value >> bitNumber) & 0x01
+    );
+
+    delayMicroseconds(UART_BIT_TIME);
+  }
+
+  digitalWrite(ESP_TX_PIN, HIGH);
+  delayMicroseconds(UART_BIT_TIME);
+}
+
+void sendTelemetry() {
+  readGPS();
+  readSensors();
+
+  bool gpsFix =
+    gps.location.isValid() &&
+    gps.location.age() < GPS_STALE_MS;
+
+  int satellites = 0;
+
+  if (gps.satellites.isValid()) {
+    satellites = gps.satellites.value();
+  }
+
+  char message[100];
+
+  if (gpsFix) {
+    char latitudeBuffer[20];
+    char longitudeBuffer[20];
+
+    formatCoordinate(
+      gps.location.lat(),
+      latitudeBuffer,
+      sizeof(latitudeBuffer)
+    );
+
+    formatCoordinate(
+      gps.location.lng(),
+      longitudeBuffer,
+      sizeof(longitudeBuffer)
+    );
+
+    snprintf(
+      message,
+      sizeof(message),
+      "DATA,%s,%s,%d,%d,%d,%d\n",
+      latitudeBuffer,
+      longitudeBuffer,
+      satellites,
+      vibrationValue,
+      micRawValue,
+      pirValue
+    );
+  } else {
+    snprintf(
+      message,
+      sizeof(message),
+      "DATA,NO_FIX,NO_FIX,%d,%d,%d,%d\n",
+      satellites,
+      vibrationValue,
+      micRawValue,
+      pirValue
+    );
+  }
+
+  // Pause GPS SoftwareSerial reception only during telemetry TX.
+  gpsSerial.stopListening();
+
+  for (size_t i = 0; message[i] != '\0'; i++) {
+    sendUARTByte((byte)message[i]);
+  }
+
+  gpsSerial.listen();
+
+  // UNO hardware Serial is also connected to HC-05.
+  // Do not send diagnostic text here; it can interfere with Bluetooth.
+}
+
+// ---------------- BLUETOOTH COMMAND RECEIVER ----------------
+
+char commandBuffer[48];
+byte commandIndex = 0;
+
+unsigned long lastValidPacket = 0;
+const unsigned long COMMAND_TIMEOUT = 700;
+
+bool parseInteger(char *value, long &result) {
+  if (value == NULL || *value == '\0') {
+    return false;
+  }
+
+  char *endPointer;
+  result = strtol(value, &endPointer, 10);
+
+  return (*endPointer == '\0');
+}
+
+void processJoystickPacket(char *command) {
+  char *comma1 = strchr(command, ',');
+
+  if (comma1 == NULL) return;
+  *comma1 = '\0';
+
+  char *tiltText = comma1 + 1;
+  char *comma2 = strchr(tiltText, ',');
+
+  if (comma2 == NULL) return;
+  *comma2 = '\0';
+
+  char *directionText = comma2 + 1;
+
+  long requestedPan;
+  long requestedTilt;
+
+  if (!parseInteger(command, requestedPan)) return;
+  if (!parseInteger(tiltText, requestedTilt)) return;
+
+  if (requestedPan < PAN_MIN || requestedPan > PAN_MAX) return;
+  if (requestedTilt < TILT_MIN || requestedTilt > TILT_MAX) return;
+
+  if (strlen(directionText) != 1) return;
+
+  char requestedDirection = toupper(directionText[0]);
+
+  if (
+    requestedDirection != 'F' &&
+    requestedDirection != 'B' &&
+    requestedDirection != 'L' &&
+    requestedDirection != 'R' &&
+    requestedDirection != 'S'
+  ) {
+    return;
+  }
+
+  lastValidPacket = millis();
+
+  updateServos(
+    (int)requestedPan,
+    (int)requestedTilt
+  );
+
+  driveRover(requestedDirection);
+}
+
+void readBluetooth() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+
+    if (c == '\n') {
+      commandBuffer[commandIndex] = '\0';
+
+      if (commandIndex > 0) {
+        processJoystickPacket(commandBuffer);
+      }
+
+      commandIndex = 0;
+    }
+    else if (c != '\r') {
+      if (commandIndex < sizeof(commandBuffer) - 1) {
+        commandBuffer[commandIndex++] = c;
+      } else {
+        commandIndex = 0;
+      }
+    }
+  }
+}
+
+// ---------------- SETUP ----------------
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(VIB_PIN, INPUT);
+  pinMode(PIR_PIN, INPUT);
+
+  pinMode(ESP_TX_PIN, OUTPUT);
+  digitalWrite(ESP_TX_PIN, HIGH);
+
+  setMotorSpeed();
+  stopRover();
+
+  gpsSerial.begin(9600);
+  gpsSerial.listen();
+
+  panServo.attach(PAN_PIN);
+  tiltServo.attach(TILT_PIN);
+
+  currentPan = PAN_HOME;
+  currentTilt = TILT_HOME;
+
+  panServo.write(PAN_HOME);
+  tiltServo.write(TILT_HOME);
+
+  lastValidPacket = millis();
+  lastTelemetry = millis();
+}
+
+// ---------------- MAIN LOOP ----------------
+
+void loop() {
+  readBluetooth();
+  readGPS();
+
+  // Stop wheels if Bluetooth packets stop arriving.
+  // Servos retain their last received positions.
+  if (millis() - lastValidPacket > COMMAND_TIMEOUT) {
+    stopRover();
+  }
+
+  if (millis() - lastTelemetry >= TELEMETRY_INTERVAL) {
+    lastTelemetry = millis();
+    sendTelemetry();
+  }
+}
