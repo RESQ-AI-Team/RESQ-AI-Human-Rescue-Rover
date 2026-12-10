@@ -1,1 +1,455 @@
 
+/*
+  RESQ-AI NANO CONTROLLER - SERVO HOME RETURN
+
+  HC-05: RX D2, TX D3
+  OLED: SDA A4, SCL A5
+
+  GIMBAL JOYSTICK:
+    PAN  -> A0
+    TILT -> A1
+
+  ROVER JOYSTICK:
+    X -> A2
+    Y -> A3
+
+  Packet to UNO:
+    pan,tilt,direction
+
+  Behaviour:
+  - PAN and TILT operate independently.
+  - PAN returns to 90 degrees after release.
+  - TILT returns to 105 degrees after release.
+  - Rover joystick does not affect servos.
+  - Axis lock prevents accidental switching.
+*/
+
+#include <Wire.h>
+#include <SoftwareSerial.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+SoftwareSerial BT(2, 3);
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1
+);
+
+#define PAN_X A0
+#define TILT_Y A1
+#define DRIVE_X A2
+#define DRIVE_Y A3
+
+// ---------------- CALIBRATION ----------------
+
+int panCenter = 512;
+int tiltCenter = 512;
+int driveXCenter = 512;
+int driveYCenter = 512;
+
+const int GIMBAL_START = 160;
+const int GIMBAL_RELEASE = 90;
+const int DRIVE_DEADZONE = 150;
+
+// ---------------- SERVO POSITIONS ----------------
+
+const int PAN_HOME = 90;
+const int TILT_HOME = 105;
+
+const int PAN_LEFT = 180;
+const int PAN_RIGHT = 0;
+
+const int TILT_UP = 75;
+const int TILT_DOWN = 135;
+
+int pan = PAN_HOME;
+int tilt = TILT_HOME;
+
+// ---------------- ROVER ----------------
+
+char direction = 'S';
+
+// ---------------- GIMBAL MODE ----------------
+
+#define MODE_NONE  0
+#define MODE_PAN   1
+#define MODE_TILT  2
+
+byte gimbalMode = MODE_NONE;
+
+byte gimbalDirection = 0;
+
+unsigned long neutralStart = 0;
+const unsigned long NEUTRAL_HOLD_MS = 200;
+
+// ---------------- TIMERS ----------------
+
+unsigned long lastOLED = 0;
+unsigned long lastDebug = 0;
+unsigned long lastPacket = 0;
+
+// ---------------- ANALOG AVERAGE ----------------
+
+int readAverage(int pin) {
+  long total = 0;
+
+  for (int i = 0; i < 8; i++) {
+    total += analogRead(pin);
+  }
+
+  return total / 8;
+}
+
+// ---------------- CALIBRATION ----------------
+
+void calibrateJoysticks() {
+  long p = 0;
+  long t = 0;
+  long x = 0;
+  long y = 0;
+
+  for (int i = 0; i < 100; i++) {
+    p += analogRead(PAN_X);
+    t += analogRead(TILT_Y);
+    x += analogRead(DRIVE_X);
+    y += analogRead(DRIVE_Y);
+
+    delay(5);
+  }
+
+  panCenter = p / 100;
+  tiltCenter = t / 100;
+  driveXCenter = x / 100;
+  driveYCenter = y / 100;
+}
+
+// ---------------- GIMBAL CONTROL ----------------
+
+void updateGimbal() {
+
+  int dx = readAverage(PAN_X) - panCenter;
+  int dy = readAverage(TILT_Y) - tiltCenter;
+
+  int xMovement = abs(dx);
+  int yMovement = abs(dy);
+
+  bool bothAxesNeutral =
+    xMovement < GIMBAL_RELEASE &&
+    yMovement < GIMBAL_RELEASE;
+
+  // Return the previously controlled servo HOME
+  // only after both gimbal axes remain neutral.
+
+  if (bothAxesNeutral) {
+
+    if (neutralStart == 0) {
+      neutralStart = millis();
+    }
+
+    if (millis() - neutralStart >= NEUTRAL_HOLD_MS) {
+
+      if (gimbalMode == MODE_PAN) {
+        pan = PAN_HOME;
+      }
+
+      else if (gimbalMode == MODE_TILT) {
+        tilt = TILT_HOME;
+      }
+
+      gimbalMode = MODE_NONE;
+      gimbalDirection = 0;
+    }
+
+  } else {
+    neutralStart = 0;
+  }
+
+  // Select a new axis only when no axis is locked.
+
+  if (gimbalMode == MODE_NONE) {
+
+    if (
+      xMovement > GIMBAL_START ||
+      yMovement > GIMBAL_START
+    ) {
+
+      if (xMovement > yMovement + 35) {
+        gimbalMode = MODE_PAN;
+      }
+
+      else if (yMovement > xMovement + 35) {
+        gimbalMode = MODE_TILT;
+      }
+
+      else if (xMovement > GIMBAL_START + 35) {
+        gimbalMode = MODE_PAN;
+      }
+
+      else if (yMovement > GIMBAL_START + 35) {
+        gimbalMode = MODE_TILT;
+      }
+    }
+  }
+
+  // PAN ONLY
+
+  if (gimbalMode == MODE_PAN) {
+
+    if (dx < -GIMBAL_RELEASE) {
+      pan = PAN_LEFT;
+      gimbalDirection = 1;
+    }
+
+    else if (dx > GIMBAL_RELEASE) {
+      pan = PAN_RIGHT;
+      gimbalDirection = 2;
+    }
+  }
+
+  // TILT ONLY
+
+  else if (gimbalMode == MODE_TILT) {
+
+    if (dy < -GIMBAL_RELEASE) {
+      tilt = TILT_UP;
+      gimbalDirection = 3;
+    }
+
+    else if (dy > GIMBAL_RELEASE) {
+      tilt = TILT_DOWN;
+      gimbalDirection = 4;
+    }
+  }
+}
+
+// ---------------- ROVER CONTROL ----------------
+
+void updateRover() {
+
+  int x = readAverage(DRIVE_X) - driveXCenter;
+  int y = readAverage(DRIVE_Y) - driveYCenter;
+
+  if (
+    abs(x) < DRIVE_DEADZONE &&
+    abs(y) < DRIVE_DEADZONE
+  ) {
+    direction = 'S';
+    return;
+  }
+
+  if (abs(y) >= abs(x)) {
+    direction = (y < 0) ? 'F' : 'B';
+  }
+
+  else {
+    direction = (x < 0) ? 'L' : 'R';
+  }
+}
+
+// ---------------- OLED ARROWS ----------------
+
+void drawBigArrow(char dir) {
+
+  if (dir == 'F') {
+    display.fillRect(57, 27, 14, 29, SSD1306_WHITE);
+    display.fillTriangle(
+      64, 7, 35, 32, 93, 32,
+      SSD1306_WHITE
+    );
+  }
+
+  else if (dir == 'B') {
+    display.fillRect(57, 12, 14, 29, SSD1306_WHITE);
+    display.fillTriangle(
+      64, 57, 35, 32, 93, 32,
+      SSD1306_WHITE
+    );
+  }
+
+  else if (dir == 'L') {
+    display.fillRect(40, 25, 55, 14, SSD1306_WHITE);
+    display.fillTriangle(
+      19, 32, 49, 9, 49, 55,
+      SSD1306_WHITE
+    );
+  }
+
+  else if (dir == 'R') {
+    display.fillRect(33, 25, 55, 14, SSD1306_WHITE);
+    display.fillTriangle(
+      109, 32, 79, 9, 79, 55,
+      SSD1306_WHITE
+    );
+  }
+}
+
+// ---------------- GIMBAL DISPLAY ----------------
+
+void drawGimbalStatus() {
+
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 54);
+
+  if (gimbalDirection == 1) {
+    display.print("GIMBAL: PAN LEFT");
+  }
+
+  else if (gimbalDirection == 2) {
+    display.print("GIMBAL: PAN RIGHT");
+  }
+
+  else if (gimbalDirection == 3) {
+    display.print("GIMBAL: TILT UP");
+  }
+
+  else if (gimbalDirection == 4) {
+    display.print("GIMBAL: TILT DOWN");
+  }
+
+  else {
+    display.print("P:");
+    display.print(pan);
+    display.print(" T:");
+    display.print(tilt);
+  }
+}
+
+// ---------------- OLED DISPLAY ----------------
+
+void updateOLED() {
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+  display.setCursor(22, 0);
+  display.print("RESQ-AI ROVER");
+
+  display.drawLine(
+    0, 10, 127, 10,
+    SSD1306_WHITE
+  );
+
+  if (direction != 'S') {
+
+    display.setTextSize(1);
+    display.setCursor(43, 12);
+
+    if (direction == 'F') display.print("FORWARD");
+    else if (direction == 'B') display.print("BACKWARD");
+    else if (direction == 'L') display.print("LEFT");
+    else if (direction == 'R') display.print("RIGHT");
+
+    drawBigArrow(direction);
+  }
+
+  else {
+
+    display.setTextSize(2);
+    display.setCursor(40, 20);
+    display.print("STOP");
+  }
+
+  drawGimbalStatus();
+  display.display();
+}
+
+// ---------------- SEND PACKET TO UNO ----------------
+
+void sendControllerPacket() {
+
+  BT.print(pan);
+  BT.print(',');
+  BT.print(tilt);
+  BT.print(',');
+  BT.println(direction);
+}
+
+// ---------------- SETUP ----------------
+
+void setup() {
+
+  Serial.begin(9600);
+  BT.begin(9600);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    while (true) {
+      delay(100);
+    }
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(22, 25);
+  display.print("RESQ-AI STARTING");
+  display.display();
+
+  delay(1000);
+
+  calibrateJoysticks();
+
+  pan = PAN_HOME;
+  tilt = TILT_HOME;
+
+  direction = 'S';
+  gimbalMode = MODE_NONE;
+  gimbalDirection = 0;
+  neutralStart = 0;
+
+  sendControllerPacket();
+  updateOLED();
+}
+
+// ---------------- MAIN LOOP ----------------
+
+void loop() {
+
+  updateGimbal();
+  updateRover();
+
+  if (millis() - lastPacket >= 50) {
+    lastPacket = millis();
+    sendControllerPacket();
+  }
+
+  if (millis() - lastOLED >= 100) {
+    lastOLED = millis();
+    updateOLED();
+  }
+
+  if (millis() - lastDebug >= 500) {
+
+    lastDebug = millis();
+
+    Serial.print("PAN=");
+    Serial.print(pan);
+
+    Serial.print(" TILT=");
+    Serial.print(tilt);
+
+    Serial.print(" DRIVE=");
+    Serial.print(direction);
+
+    Serial.print(" MODE=");
+
+    if (gimbalMode == MODE_PAN) {
+      Serial.println("PAN");
+    }
+
+    else if (gimbalMode == MODE_TILT) {
+      Serial.println("TILT");
+    }
+
+    else {
+      Serial.println("NONE");
+    }
+  }
+}
