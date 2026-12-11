@@ -55,7 +55,6 @@ https://resq-ai-robot-dashboard-0825.bolt.host/#/overview
 
 - `Arduino_Code/` – UNO, Nano and ESP32-CAM programs.
 - `Circuit_Diagrams/` – Circuit diagrams and wiring references.
-- `System_Architecture/` – Block diagrams and flowcharts.
 - `Project_Documentation/` – Project report and technical documents.
 - `Working_Outputs/` – Test results, screenshots and demonstration outputs.
 - `Project_Images/` – Prototype and hardware photographs.
